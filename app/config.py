@@ -27,8 +27,9 @@ class Settings(BaseSettings):
     port: int = 8000
 
     # Placeholder for the LLM endpoint that will be added in week 2.
-    llm_api_base: str = ""
-    llm_api_key: str = ""
+    llm_api_base: str = "http://localhost:11434/v1"  # 原来是 ""，给默认值
+    llm_api_key: str = "ollama"  # 本地不校验
+    llm_model: str = "qwen3:8b"  # 新增
 
     @property
     def is_prod(self) -> bool:

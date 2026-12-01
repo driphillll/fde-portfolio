@@ -6,15 +6,14 @@ foundation that later weeks extend with RAG and Agent capabilities.
 """
 import json
 import logging
-import os
 import time
 import uuid
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Request, HTTPException
 from fastapi.responses import JSONResponse
-from openai import OpenAI, AsyncOpenAI, APIError
-from pydantic import BaseModel, Field
+from openai import AsyncOpenAI, APIError
+from pydantic import BaseModel, Field, ValidationError
 
 from . import __version__
 from .config import Settings, get_settings
@@ -24,6 +23,23 @@ logging.basicConfig(
     format="%(asctime)s %(levelname)s [%(name)s] %(message)s",
 )
 logger = logging.getLogger("fde-service")
+
+
+# ---- 数据契约：定义在模块顶层，一次定义、全程序复用，OpenAPI schema 干净 ----
+class WorkCountRequest(BaseModel):
+    text: str
+
+
+class ExtractRequest(BaseModel):
+    text: str = Field(min_length=1)
+
+
+class PersonInfo(BaseModel):
+    """出口数据契约：模型输出必须满足这个 schema。"""
+
+    name: str
+    city: str
+    age: int
 
 
 @asynccontextmanager
@@ -37,10 +53,9 @@ async def lifespan(app: FastAPI):
     logger.info("service_stopped")
 
 
-# def create_app(settings: Settings | None = None) -> FastAPI:
 def create_app(
-        settings: Settings | None = None,
-        llm_client: AsyncOpenAI | None = None,
+    settings: Settings | None = None,
+    llm_client: AsyncOpenAI | None = None,
 ) -> FastAPI:
     settings = settings or get_settings()
     app = FastAPI(
@@ -99,36 +114,22 @@ def create_app(
         and wires it to an LLM call."""
         return {"received": payload, "count": len(payload)}
 
-    class workCountRequest(BaseModel):
-        text: str
-
     @app.post("/v1/wordcount", tags=["baseline"])
-    async def wordcount(payload: workCountRequest) -> dict[str, int]:
+    async def wordcount(payload: WorkCountRequest) -> dict[str, int]:
         return {"count": len(payload.text.split())}
-
-    class ExtractRequest(BaseModel):  # 别再借 workCountRequest，语义不对
-        text: str = Field(min_length=1)
-
-    class PersonInfo(BaseModel):  # 出口数据契约
-        name: str
-        city: str
-        age: int
 
     @app.post("/v1/llm/structured", tags=["llm"], response_model=PersonInfo)
     async def structured(question: ExtractRequest, request: Request) -> PersonInfo:
-        if not question.text:
-            raise HTTPException(status_code=422, detail="No text")
-
-        client: AsyncOpenAI = request.app.state.llm.client
+        client: AsyncOpenAI = request.app.state.llm_client
         settings: Settings = request.app.state.settings
-        system_prompt = """你是一个信息抽取助手，只输出 JSON：name/city/age。"""
-
         messages = [
-            {"role": "system", "content": system_prompt},
+            {
+                "role": "system",
+                "content": "你是一个信息抽取助手，只输出 JSON：name/city/age。",
+            },
             {"role": "user", "content": question.text},
         ]
 
-        print("  --- 第 1 轮 / 共 1 轮 · [PLAN 模型规划] ---")
         try:
             response = await client.chat.completions.create(
                 model=settings.llm_model,
@@ -140,22 +141,23 @@ def create_app(
             logger.exception("LLM 调用失败")
             raise HTTPException(status_code=502, detail="模型服务暂不可用") from e
 
-        msg = response.choices[0].message
+        content = response.choices[0].message.content if response.choices else None
+        if not content:
+            raise HTTPException(status_code=502, detail="模型未返回有效内容")
 
-        assistant_msg = {
-            "role": "assistant",
-            "content": msg.content,
-        }
-
-        messages.append(assistant_msg)
-
-        result = {}
+        # 出口收口：JSON 解析 + Pydantic 校验，两类失败分别转 502，
+        # 不让 ResponseValidationError 冒成 500。
         try:
-            result = json.loads(msg.content)
+            data = json.loads(content)
         except json.JSONDecodeError as e:
-            ## 此处应该写入log，可是这个是测试项目，所以暂时print,不加日志类了
-            print(f"JSON解析异常，错误信息:{e}")
-        return result
+            logger.warning("LLM 输出不是合法 JSON: %s", e)
+            raise HTTPException(status_code=502, detail="模型输出格式错误") from e
+
+        try:
+            return PersonInfo.model_validate(data)
+        except ValidationError as e:
+            logger.warning("LLM 输出字段不符合约定: %s", e)
+            raise HTTPException(status_code=502, detail="模型输出字段不符合约定") from e
 
     return app
 

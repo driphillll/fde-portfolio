@@ -16,6 +16,12 @@ from openai import AsyncOpenAI, APIError
 from pydantic import BaseModel, Field, ValidationError
 
 from . import __version__
+from .agent_loop import (
+    ToolCallError,
+    ToolsCallRequest,
+    ToolsCallResponse,
+    run_tools_call,
+)
 from .config import Settings, get_settings
 
 logging.basicConfig(
@@ -54,8 +60,8 @@ async def lifespan(app: FastAPI):
 
 
 def create_app(
-    settings: Settings | None = None,
-    llm_client: AsyncOpenAI | None = None,
+        settings: Settings | None = None,
+        llm_client: AsyncOpenAI | None = None,
 ) -> FastAPI:
     settings = settings or get_settings()
     app = FastAPI(
@@ -158,6 +164,20 @@ def create_app(
         except ValidationError as e:
             logger.warning("LLM 输出字段不符合约定: %s", e)
             raise HTTPException(status_code=502, detail="模型输出字段不符合约定") from e
+
+    @app.post("/v1/llm/tools_call", tags=["llm"], response_model=ToolsCallResponse)
+    async def tools_call(question: ToolsCallRequest, request: Request) -> ToolsCallResponse:
+        """薄路由：把 HTTP 请求交给工具循环，异常统一映射为 HTTP 状态码。"""
+        client: AsyncOpenAI = request.app.state.llm_client
+        settings: Settings = request.app.state.settings
+        try:
+            return await run_tools_call(
+                client,
+                settings,
+                question,
+            )
+        except ToolCallError as e:
+            raise HTTPException(status_code=e.status_code, detail=e.detail) from e
 
     return app
 

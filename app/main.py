@@ -17,8 +17,8 @@ from openai.types.beta import assistant
 from pydantic import BaseModel, Field, ValidationError
 
 from . import __version__
-from config import Settings, get_settings
-from tools import SEARCH_KB_SCHEMA, TOOL_IMPL
+from .config import Settings, get_settings
+from .tools import SEARCH_KB_SCHEMA, TOOL_IMPL
 
 logging.basicConfig(
     level=logging.INFO,
@@ -237,7 +237,7 @@ def create_app(
                 response = await client.chat.completions.create(
                     model=settings.llm_model,
                     messages=messages,
-                    tools=SEARCH_KB_SCHEMA,
+                    tools=[SEARCH_KB_SCHEMA],
                     ## tool_choice 三档："auto"（模型自己决定，当前）、"none"（禁用工具，纯文本作答）、"required"（必须至少调一个）
                     tool_choice="auto",
                     extra_body={"chat_template_kwargs": {"enable_thinking": False}},
@@ -264,8 +264,8 @@ def create_app(
                             "id": call.id,
                             "type": "function",
                             "function": {
-                                "name": call.function_name,
-                                "arguments": call.function_arguments or "{}"
+                                "name": call.function.name,
+                                "arguments": call.function.arguments or "{}"
                             },
                         }
                     )
@@ -304,12 +304,12 @@ def create_app(
                     print(f"      [模型决策] {name} {args}")
                     tool_used.append(name)
                     result = TOOL_IMPL[name](**args)
-                    rag_hits.append(result)
+                    rag_hits.extend(result)
                 messages.append(
                     {
                         "role": "tool",
                         "tool_call_id": call["id"],
-                        "content":result,
+                        "content":json.dumps(result, ensure_ascii=False),
                     }
                 )
 

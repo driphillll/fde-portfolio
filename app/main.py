@@ -13,19 +13,23 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI, Request, HTTPException
 from fastapi.responses import JSONResponse
 from openai import AsyncOpenAI, APIError
-from openai.types.beta import assistant
 from pydantic import BaseModel, Field, ValidationError
 
 from . import __version__
+from .agent_loop import (
+    ToolCallError,
+    ToolsCallRequest,
+    ToolsCallResponse,
+    run_tools_call,
+)
 from .config import Settings, get_settings
-from .tools import SEARCH_KB_SCHEMA, TOOL_IMPL
 
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s %(levelname)s [%(name)s] %(message)s",
 )
 logger = logging.getLogger("fde-service")
-MAX_STEPS = 8
+
 
 # ---- 数据契约：定义在模块顶层，一次定义、全程序复用，OpenAPI schema 干净 ----
 class WorkCountRequest(BaseModel):
@@ -44,16 +48,6 @@ class PersonInfo(BaseModel):
     age: int
 
 
-class ToolsCallRequest(BaseModel):
-    message: str = Field(min_length=1)
-
-
-class ToolsCallResponse(BaseModel):
-    answer: str
-    tool_calls_used: list[str]
-    hits: list[dict]
-
-
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     settings: Settings = app.state.settings
@@ -64,46 +58,6 @@ async def lifespan(app: FastAPI):
     yield
     logger.info("service_stopped")
 
-
-def confirm_tool_calls(tool_calls: list) -> list | None:
-    if not tool_calls:
-        return tool_calls
-
-    print("\n" + "  " + "=" * 56)
-    print("  [CONFIRM 人工确认中断点] 模型请求执行以下工具：")
-    for i, call in enumerate(tool_calls, 1):
-        fn = call["function"]
-        print(f"    {i}. {fn['name']}({fn['arguments']})")
-    print("  " + "-" * 56)
-    print("    y = 全部执行   n = 全部拒绝   e = 逐个审阅/改参数   q = 退出")
-    print("  " + "=" * 56)
-
-    choice = input("  你的决定 [y/n/e/q，默认 y]: ").strip().lower() or "y"
-
-    if choice == "q":
-        print("  用户中止。")
-        return None
-    if choice == "n":
-        for call in tool_calls:
-            call["_rejected"] = True  # 打标记，EXECUTE 阶段回填"用户拒绝"
-        print("  已拒绝全部工具调用。")
-        return tool_calls
-    if choice == "e":
-        for i, call in enumerate(tool_calls, 1):
-            fn = call["function"]
-            print(f"\n    第 {i} 个：{fn['name']}({fn['arguments']})")
-            sub = input("    y=执行 / n=拒绝 / 直接输入新参数JSON(改后执行) [y]: ").strip().lower() or "y"
-            if sub == "n":
-                call["_rejected"] = True
-            elif sub not in ("y", ""):
-                try:
-                    new_args = json.loads(sub)
-                    fn["arguments"] = json.dumps(new_args, ensure_ascii=False)
-                    print(f"    已改为：{fn['arguments']}")
-                except json.JSONDecodeError:
-                    print("    不是合法 JSON，保持原参数。")
-        return tool_calls
-    return tool_calls  # y：原样执行
 
 def create_app(
         settings: Settings | None = None,
@@ -211,114 +165,19 @@ def create_app(
             logger.warning("LLM 输出字段不符合约定: %s", e)
             raise HTTPException(status_code=502, detail="模型输出字段不符合约定") from e
 
-    @app.post("/v1/llm/tools_call", tags=["llm"])
+    @app.post("/v1/llm/tools_call", tags=["llm"], response_model=ToolsCallResponse)
     async def tools_call(question: ToolsCallRequest, request: Request) -> ToolsCallResponse:
+        """薄路由：把 HTTP 请求交给工具循环，异常统一映射为 HTTP 状态码。"""
         client: AsyncOpenAI = request.app.state.llm_client
         settings: Settings = request.app.state.settings
-        messages = [
-            {
-                "role": "system",
-                "content": (
-                    "你是企业内部知识助手。涉及差旅报销、年假、VPN 等公司内部政策的问题，"
-                    "必须先调用 search_kb 检索知识库，并只依据检索到的片段作答；"
-                    "检索不到就明确说'知识库中未找到相关信息'，不要编造。"
-                    "通用常识或闲聊直接回答，不必调用工具。"
-                ),
-            },
-            {"role": "user", "content": question.message},
-        ]
-
-        tool_used = []
-        rag_hits = []
-        ## 从1循环到8，可是下标是从1到8，不是从0~7
-        for step in range(1, MAX_STEPS + 1):
-            print(f"  --- 第 {step} 轮 · [PLAN 模型规划] ---")
-            try:
-                response = await client.chat.completions.create(
-                    model=settings.llm_model,
-                    messages=messages,
-                    tools=[SEARCH_KB_SCHEMA],
-                    ## tool_choice 三档："auto"（模型自己决定，当前）、"none"（禁用工具，纯文本作答）、"required"（必须至少调一个）
-                    tool_choice="auto",
-                    extra_body={"chat_template_kwargs": {"enable_thinking": False}},
-                )
-            except APIError as e:
-                logger.exception("LLM 调用失败")
-                raise HTTPException(status_code=502, detail="模型服务暂不可用") from e
-
-            msg = response.choices[0].message if response.choices else None
-            if not msg:
-                raise HTTPException(status_code=502, detail="模型返回的choice为空")
-
-            # 把 assistant 消息转成普通 dict，方便在中断点编辑参数
-            assistant_msg = {
-                "role": "assistant",
-                "content": msg.content,
-            }
-
-            raw_calls = []
-            if msg.tool_calls:
-                for call in msg.tool_calls:
-                    raw_calls.append(
-                        {
-                            "id": call.id,
-                            "type": "function",
-                            "function": {
-                                "name": call.function.name,
-                                "arguments": call.function.arguments or "{}"
-                            },
-                        }
-                    )
-                assistant_msg["tool_calls"] = raw_calls
-
-            ## 整个回给模型的消息体重增加工具调用的信息和参数
-            messages.append(assistant_msg)
-
-            if not raw_calls:
-                print(f"\n  [ANSWER 最终答案]\n")
-                print(msg.content or "(空)")
-                return ToolsCallResponse(
-                    answer=msg.content or "",
-                    tool_calls_used=tool_used,
-                    hits=rag_hits,
-                )
-
-            # ---------- 状态：CONFIRM 人工确认中断点 ----------
-            decided = confirm_tool_calls(raw_calls)
-            if decided is None:
-                return ToolsCallResponse(
-                    answer="用户中止",
-                    tool_calls_used=tool_used,
-                    hits=rag_hits,
-                )
-
-            # ---------- 状态：EXECUTE + OBSERVE ----------
-            print(f"  --- 第 {step} 轮 · [EXECUTE 执行 / OBSERVE 回填] ---")
-            for call in decided:
-                if call.get("_rejected"):
-                    result = "用户拒绝执行该工具调用。请根据已有信息回答，或换一种方式检索。"
-                    print(f"      [已拒绝] {call['function']['name']}")
-                else:
-                    name = call["function"]["name"]
-                    args = json.loads(call["function"]["arguments"] or "{}")
-                    print(f"      [模型决策] {name} {args}")
-                    tool_used.append(name)
-                    result = TOOL_IMPL[name](**args)
-                    rag_hits.extend(result)
-                messages.append(
-                    {
-                        "role": "tool",
-                        "tool_call_id": call["id"],
-                        "content":json.dumps(result, ensure_ascii=False),
-                    }
-                )
-
-        print(f"\n达到最大步数 {MAX_STEPS}，强制停止。")
-        return ToolsCallResponse(
-            answer="",
-            tool_calls_used=tool_used,
-            hits=rag_hits,
-        )
+        try:
+            return await run_tools_call(
+                client,
+                settings,
+                question,
+            )
+        except ToolCallError as e:
+            raise HTTPException(status_code=e.status_code, detail=e.detail) from e
 
     return app
 

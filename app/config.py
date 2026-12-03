@@ -30,6 +30,8 @@ class Settings(BaseSettings):
     llm_api_base: str = "http://localhost:11434/v1"  # 原来是 ""，给默认值
     llm_api_key: str = "ollama"  # 本地不校验
     llm_model: str = "qwen3:8b"  # 新增
+    llm_timeout_seconds: float = Field(default=30.0, gt=0, description="单次 LLM 调用超时")
+    max_tool_steps: int = Field(default=8, ge=1, le=20, description="工具循环最大轮次")
 
     @property
     def is_prod(self) -> bool:

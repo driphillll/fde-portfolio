@@ -1,3 +1,6 @@
+from pydantic import BaseModel, Field
+
+
 DOCS = [
     {"id": "faq-01", "text": "差旅报销标准：高铁二等座、经济舱，住宿每晚不超过 500 元"},
     {"id": "faq-02", "text": "年假规则：入职满一年 5 天，满五年 10 天"},
@@ -32,7 +35,15 @@ def search_kb(query: str, top_k: int = 3) -> list[dict]:
     # 不足 3 条时返回已有的全部，不会报错。等价于 C++/Go 里的取前 N 个元素。
     return hits[:top_k]
 
+class SearchKbArgs(BaseModel):
+    """执行前校验模型给出的参数，防止幻觉参数直接进函数。"""
+
+    query: str = Field(min_length=1)
+    top_k: int = Field(default=3, ge=1, le=10)
+
+
 TOOL_IMPL = {"search_kb": search_kb}
+TOOL_ARGS = {"search_kb": SearchKbArgs}
 
 SEARCH_KB_SCHEMA = {
     "type": "function",

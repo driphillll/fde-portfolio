@@ -259,6 +259,24 @@ async def run_tools_call(
             {
                 "role": "assistant",
                 "content": getattr(msg, "content", None) or "",
+                # 这句 = 有条件地往 assistant 消息里加 tool_calls 键。拆两层看：
+                # ① 内层 (A if 条件 else B) 是三目表达式：条件为真取 A，为假取 B。
+                #    - raw_calls 非空（命中 if）→ 取 {"tool_calls": raw_calls}
+                #    - raw_calls 为空（走 else）→ 取 {}
+                #    注意：两支的结果都是「一个字典」，只是有的带键、有的是空的。
+                # ② 外层 ** 是字典解包：把字典的键值对摊平到当前这层大括号里，
+                #    而不是把整个字典当成一个值塞进去。
+                #    - 解包 {"tool_calls": raw_calls} → 相当于直接写 "tool_calls": raw_calls
+                #    - 解包 {} → 什么都不加
+                # 为什么不建议写死 "tool_calls": raw_calls？因为 raw_calls 为 [] 时
+                # 会留下空键 tool_calls: []，而 OpenAI 协议里只有真发起调用时才该有该字段。
+                #
+                # 例1  raw_calls = [{"id": "call_1", ...}]
+                #      内层取 {"tool_calls": [...]}, 解包后 →
+                #      {"role": "assistant", "content": "...", "tool_calls": [...]}
+                # 例2  raw_calls = []
+                #      内层取 {}, 解包后 →
+                #      {"role": "assistant", "content": "..."}   （没有 tool_calls 键）
                 **({"tool_calls": raw_calls} if raw_calls else {}),
             }
         )

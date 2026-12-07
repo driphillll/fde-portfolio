@@ -216,11 +216,21 @@ def _execute_call(call: dict, tool_used: list[str], rag_hits: list[dict]) -> str
         logger.exception("tool_failed tool=%s", name, extra={"tool": name})
         return f"工具执行失败：{e}"
 
+    # raw_result 是工具函数的返回值（search_kb 返回 list[dict]）。
+    # isinstance(raw_result, list) 判断它是不是 list（或 list 的子类）：是→摊平，否→包装。
     if isinstance(raw_result, list):
-        rag_hits.extend(raw_result)  # extend 才是一层 list[dict]；append 会变成 list[list]
+        # extend 是「把 raw_result 里的每个元素逐个追加进来」，追加的是元素而非整个列表；
+        # 想要「把整个 list 当成一个元素追加」得用 append，那会得到 [[d1,d2,d3]] 这种嵌套结构。
+        # 这里必须摊平成一层的 list[dict]，因为接口契约 hits: list[dict]，
+        # hits[0] 要直接是一条文档片段（如 {'id':'faq-01', ...}），不能是另一个列表。
+        rag_hits.extend(raw_result)
     else:
+        # 非 list 的返回值（str / int / 单个 dict 等）不能直接塞进 hits，
+        # 先包一层 {"tool": 工具名, "result": 值} 再 append，同样保住 list[dict] 形状。
         rag_hits.append({"tool": name, "result": raw_result})
-    return json.dumps(raw_result, ensure_ascii=False)  # ensure_ascii=False 保留中文原文
+    # 同一份结果有两个去处：上面给接口调用方看（hits），这里给模型看——
+    # tool 消息的 content 必须是字符串，ensure_ascii=False 保留中文原文不转义。
+    return json.dumps(raw_result, ensure_ascii=False)
 
 
 async def run_tools_call(
@@ -259,6 +269,24 @@ async def run_tools_call(
             {
                 "role": "assistant",
                 "content": getattr(msg, "content", None) or "",
+                # 这句 = 有条件地往 assistant 消息里加 tool_calls 键。拆两层看：
+                # ① 内层 (A if 条件 else B) 是三目表达式：条件为真取 A，为假取 B。
+                #    - raw_calls 非空（命中 if）→ 取 {"tool_calls": raw_calls}
+                #    - raw_calls 为空（走 else）→ 取 {}
+                #    注意：两支的结果都是「一个字典」，只是有的带键、有的是空的。
+                # ② 外层 ** 是字典解包：把字典的键值对摊平到当前这层大括号里，
+                #    而不是把整个字典当成一个值塞进去。
+                #    - 解包 {"tool_calls": raw_calls} → 相当于直接写 "tool_calls": raw_calls
+                #    - 解包 {} → 什么都不加
+                # 为什么不建议写死 "tool_calls": raw_calls？因为 raw_calls 为 [] 时
+                # 会留下空键 tool_calls: []，而 OpenAI 协议里只有真发起调用时才该有该字段。
+                #
+                # 例1  raw_calls = [{"id": "call_1", ...}]
+                #      内层取 {"tool_calls": [...]}, 解包后 →
+                #      {"role": "assistant", "content": "...", "tool_calls": [...]}
+                # 例2  raw_calls = []
+                #      内层取 {}, 解包后 →
+                #      {"role": "assistant", "content": "..."}   （没有 tool_calls 键）
                 **({"tool_calls": raw_calls} if raw_calls else {}),
             }
         )

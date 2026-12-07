@@ -216,11 +216,21 @@ def _execute_call(call: dict, tool_used: list[str], rag_hits: list[dict]) -> str
         logger.exception("tool_failed tool=%s", name, extra={"tool": name})
         return f"工具执行失败：{e}"
 
+    # raw_result 是工具函数的返回值（search_kb 返回 list[dict]）。
+    # isinstance(raw_result, list) 判断它是不是 list（或 list 的子类）：是→摊平，否→包装。
     if isinstance(raw_result, list):
-        rag_hits.extend(raw_result)  # extend 才是一层 list[dict]；append 会变成 list[list]
+        # extend 是「把 raw_result 里的每个元素逐个追加进来」，追加的是元素而非整个列表；
+        # 想要「把整个 list 当成一个元素追加」得用 append，那会得到 [[d1,d2,d3]] 这种嵌套结构。
+        # 这里必须摊平成一层的 list[dict]，因为接口契约 hits: list[dict]，
+        # hits[0] 要直接是一条文档片段（如 {'id':'faq-01', ...}），不能是另一个列表。
+        rag_hits.extend(raw_result)
     else:
+        # 非 list 的返回值（str / int / 单个 dict 等）不能直接塞进 hits，
+        # 先包一层 {"tool": 工具名, "result": 值} 再 append，同样保住 list[dict] 形状。
         rag_hits.append({"tool": name, "result": raw_result})
-    return json.dumps(raw_result, ensure_ascii=False)  # ensure_ascii=False 保留中文原文
+    # 同一份结果有两个去处：上面给接口调用方看（hits），这里给模型看——
+    # tool 消息的 content 必须是字符串，ensure_ascii=False 保留中文原文不转义。
+    return json.dumps(raw_result, ensure_ascii=False)
 
 
 async def run_tools_call(
